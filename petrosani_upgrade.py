@@ -63,6 +63,31 @@ def rings(f):
     if g["type"] == "Polygon": return c
     return [r for p in c for r in p]
 
+def bare_ground(geo, features):
+    """The elevation model includes roofs and tree crowns. In built-up cells, estimate the ground beneath them.
+    This is a filter, not survey data."""
+    from numpy.lib.stride_tricks import sliding_window_view as sw
+    def win(a, k, f): return f(sw(np.pad(a, k, mode="edge"), (2*k+1, 2*k+1)), axis=(-1, -2))
+    m, Z = geo.m, geo.z.astype(float)
+    pts = []
+    for f in features:
+        g = f["geometry"]
+        for poly in (g["coordinates"] if g["type"] == "MultiPolygon" else [g["coordinates"]]):
+            pts.extend(poly[0])
+    a = np.asarray(pts, float)
+    built = np.zeros(Z.shape, bool)
+    r = np.clip(np.rint((m["lat0"] - a[:, 1]) / m["dlat"]).astype(int), 0, Z.shape[0]-1)
+    c = np.clip(np.rint((a[:, 0] - m["lon0"]) / m["dlon"]).astype(int), 0, Z.shape[1]-1)
+    built[r, c] = True
+    weight = win((win(built.astype(np.float32), 4, np.sum) >= 6).astype(np.float32), 3, np.mean)
+    weight = np.clip(win(weight, 3, np.mean) * 1.3, 0, 1)
+    ground = np.minimum(Z, win(win(Z, 3, np.min), 3, np.max))
+    for _ in range(2): ground = win(ground, 2, np.mean)
+    geo.z = (Z + np.clip(ground - Z, -9.0, 1.0) * weight).astype(np.float32)
+    old_z0, geo.z0 = geo.z0, 0.0
+    geo.z0 = geo.height(math.degrees(geo.lo), math.degrees(geo.la))
+    say(f"bare-ground filter applied (origin height changed {float(geo.z0 - old_z0):+.1f} m)")
+
 # ---------- Materials ----------
 def material(name, rgb, rough=0.9):
     m = bpy.data.materials.get(name)
@@ -199,12 +224,31 @@ def ribbon(geo, ring, width, lift, verts, faces):
     ox, oy = -ty / n * width / 2, tx / n * width / 2
     # offsets are converted back to degrees to sample terrain height at both edges
     mlon, mlat = 111320 * math.cos(geo.la), 111130
-    zl = geo.height(lon + ox/mlon, lat + oy/mlat) + lift
-    zr = geo.height(lon - ox/mlon, lat - oy/mlat) + lift
+    # level cross-section: both edges share the highest ground under the road, then smoothed along it
+    need = np.maximum.reduce([geo.height(lon + k*ox/mlon, lat + k*oy/mlat) for k in (-1, 0, 1)])
+    z = need.copy()
+    for _ in range(20):
+        z[1:-1] = np.maximum(need[1:-1], (z[:-2] + 2*z[1:-1] + z[2:]) / 4)
+    zl = zr = z + lift
     base = len(verts)
     for k in range(len(s)):
         verts.append((px[k]+ox[k], py[k]+oy[k], zl[k])); verts.append((px[k]-ox[k], py[k]-oy[k], zr[k]))
     faces += [(base+2*k, base+2*k+1, base+2*k+3, base+2*k+2) for k in range(len(s)-1)]
+    # earth banks: where an edge stands above the ground, slope it down so no gap shows
+    for sign, z_edge in ((1, zl), (-1, zr)):
+        ex, ey = px + sign*ox, py + sign*oy
+        elon, elat = lon + sign*ox/mlon, lat + sign*oy/mlat
+        drop = np.maximum(z_edge - geo.height(elon, elat), 0.0)
+        run = (0.4 + 1.3*drop) / (width/2)
+        bx, by = ex + sign*ox*run, ey + sign*oy*run
+        bz = np.minimum(geo.height(elon + sign*ox*run/mlon, elat + sign*oy*run/mlat) - 0.08, z_edge - 0.05)
+        for k in range(len(s)-1):
+            if max(drop[k], drop[k+1]) < 0.3: continue
+            b0 = len(verts)
+            q = [(ex[k], ey[k], z_edge[k]-0.03), (ex[k+1], ey[k+1], z_edge[k+1]-0.03),
+                 (bx[k+1], by[k+1], bz[k+1]), (bx[k], by[k], bz[k])]
+            verts.extend(q)
+            faces.append((b0, b0+1, b0+2, b0+3) if sign < 0 else (b0+3, b0+2, b0+1, b0))
 
 def roads(geo, features, rail, coll):
     groups, estimated = {}, 0
@@ -309,12 +353,15 @@ def buildings(geo, features, areas, coll):
             h, rule = estimate(p, it["area"], it["long"], it["short"], near, ind, seed)
         stats[it["source"] if it["source"] != "estimated" else "estimated: " + rule] += 1
         lls = np.concatenate([l[1] for part in it["parts"] for l in part])
-        ground = float(geo.height(lls[:, 0], lls[:, 1]).min())
+        under = geo.height(lls[:, 0], lls[:, 1])
+        ground = float(under.min())
+        # floor near the typical ground, so uphill walls are not more than half covered
+        floor = max(float(np.median(under)), float(under.max()) - 0.5*h)
         gable = (len(it["parts"]) == 1 and len(it["parts"][0]) == 1 and len(it["pts"]) <= 6
                  and it["area"] >= 0.85 * it["long"] * it["short"] and it["short"] <= 24
                  and p.get("roof:shape") != "flat" and h > 3.0 and not rule.startswith("industrial"))
         rise = min(it["short"] * 0.28, 3.2, h * 0.4) if gable else 0.0
-        eave = ground + h - rise
+        eave = floor + h - rise
         big = h >= 9
         wall_i = seed % 6
         roof_i = [0, 1, 0, 1, 2, 3][(seed >> 8) % 6] if gable else 3
@@ -361,6 +408,7 @@ def main():
     t = time.time()
     geo = Geo()
     data = {n: load(n + ".geojson")["features"] for n in ("buildings", "roads", "railway", "water", "areas")}
+    bare_ground(geo, data["buildings"])
     scene = bpy.data.scenes.new("PETROSANI_V2"); bpy.context.window.scene = scene
     top = new_coll("V2_PETROSANI", scene.collection)
     say("ground texture"); mat = terrain_material(ground_texture(geo, data["areas"], data["water"], data["railway"]))
